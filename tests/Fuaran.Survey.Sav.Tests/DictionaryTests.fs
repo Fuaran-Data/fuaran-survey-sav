@@ -217,6 +217,24 @@ let tests =
                           (name + " kind")
           }
 
+          test "LABELSOURCE=VARLABEL: the record writes no label, so the first variable's label is the set's" {
+              // PSPP appendix: "A string of length 0 is also written if LABELSOURCE=VARLABEL was
+              // specified." Substituting the first variable's label loses nothing the record holds.
+              use file = Fixtures.openFixture "plain-le.sav"
+              let raw = file.Raw.Extensions |> List.find (fun e -> e.Subtype = 19)
+              let enc = System.Text.Encoding.UTF8
+              Expect.equal (enc.GetString raw.Data) "$likes_e=E 11 1 1 0  mr_a mr_b\n" "the raw record"
+
+              let parsed = Dictionary.parseMrSets enc raw.Data |> List.exactlyOne
+              Expect.equal parsed.LabelSourceFlag (Some 11) "flag 11"
+              Expect.equal parsed.Label "" "the record's own label is empty"
+
+              let set = file.Dictionary.MrSets |> List.find (fun s -> s.Name = "$likes_e")
+              let first = Fixtures.variable file "mr_a"
+              Expect.equal set.Kind (MultipleDichotomy("1", FirstVariableLabel)) "label source"
+              Expect.equal set.Label first.Label "the set's label is the first variable's"
+          }
+
           test "display parameters (subtype 11) with one entry per segment" {
               use file = Fixtures.openFixture "plain-le.sav"
 
@@ -267,6 +285,7 @@ let tests =
               Expect.equal sets[0].Label "third mdgroup" "E label"
               Expect.equal sets[1].LabelSourceFlag (Some 11) "E varlabel"
               Expect.equal sets[1].CountedValue (Some "choice") "E string counted"
+              Expect.equal sets[1].Label "" "E varlabel writes an empty label"
               Expect.equal sets[1].Variables [ "n"; "o"; "p" ] "E variables"
           }
 
