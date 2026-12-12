@@ -564,9 +564,27 @@ module Dictionary =
         let same (a: string) (b: string) =
             String.Equals(a, b, StringComparison.OrdinalIgnoreCase)
 
+        let varByName =
+            let d =
+                Dictionary<string, RawVar * int * RawVar list * int>(StringComparer.OrdinalIgnoreCase)
+
+            for entry in folded do
+                let r, _, _, _ = entry
+                let n = nameOf r
+                let s = shortOf r
+
+                if not (d.ContainsKey n) then
+                    d[n] <- entry
+
+                if not (d.ContainsKey s) then
+                    d[s] <- entry
+
+            d
+
         let findVar (name: string) =
-            folded
-            |> Seq.tryFind (fun (r, _, _, _) -> same (nameOf r) name || same (shortOf r) name)
+            match varByName.TryGetValue name with
+            | true, entry -> Some entry
+            | _ -> None
 
         let resolveName (name: string) =
             findVar name
