@@ -98,6 +98,7 @@ type SavFile
         path: string,
         encodingOverride: string option,
         fs: FileStream,
+        caseStream: Stream option,
         header: Header,
         raw: RawDictionary,
         dict: Dictionary,
@@ -120,7 +121,12 @@ type SavFile
     member _.Next = next
 
     interface IDisposable with
-        member _.Dispose() = fs.Dispose()
+        member _.Dispose() =
+            match caseStream with
+            | Some s -> s.Dispose()
+            | None -> ()
+
+            fs.Dispose()
 
     /// Opens a .sav or .zsav file, reading its header and dictionary. `encodingOverride` names
     /// a .NET encoding to decode text with instead of the one the file declares.
@@ -139,23 +145,34 @@ type SavFile
                     (Dictionary.declaredEncoding raw)
                     (Dictionary.characterCode hdr.Swap raw)
 
-            // The fingerprint is the SHA-256 of the dictionary bytes, [0, DictionaryEnd).
-            let dictBytes = Array.zeroCreate<byte> (int raw.DictionaryEnd)
+            // The fingerprint is the SHA-256 of the dictionary bytes, [0, DictionaryEnd),
+            // streamed in fixed chunks so large dictionaries do not require a single allocation.
+            use hasher = IncrementalHash.CreateHash HashAlgorithmName.SHA256
             fs.Position <- 0L
-            fs.ReadExactly(dictBytes, 0, dictBytes.Length)
-            let fingerprint = Convert.ToHexStringLower(SHA256.HashData dictBytes)
+            let hashBuf = Array.zeroCreate<byte> (1 <<< 16)
+            let mutable remaining = raw.DictionaryEnd
+
+            while remaining > 0L do
+                let toRead = int (min (int64 hashBuf.Length) remaining)
+                fs.ReadExactly(hashBuf, 0, toRead)
+                hasher.AppendData(hashBuf, 0, toRead)
+                remaining <- remaining - int64 toRead
+
+            let fingerprint = Convert.ToHexStringLower(hasher.GetHashAndReset())
 
             let dict = Dictionary.build hdr raw enc fingerprint
             let sysmis = Dictionary.sysmis hdr.Swap raw
 
-            let next =
+            let caseStream, next =
                 match hdr.Compression with
-                | 0 -> Binary.uncompressedUnits fs
-                | 1 -> Binary.bytecodeUnits fs hdr.Bias
-                | 2 -> Binary.bytecodeUnits (Binary.zsavStream src) hdr.Bias
-                | c -> failwithf "Unknown compression code %d." c
+                | 0 -> None, Binary.uncompressedUnits fs
+                | 1 -> None, Binary.bytecodeUnits fs hdr.Bias
+                | 2 ->
+                    let zs = Binary.zsavStream src
+                    Some zs, Binary.bytecodeUnits zs hdr.Bias
+                | c -> raise (InvalidDataException(sprintf "Unknown compression code %d." c))
 
-            new SavFile(path, encodingOverride, fs, hdr, raw, dict, enc, sysmis, next)
+            new SavFile(path, encodingOverride, fs, caseStream, hdr, raw, dict, enc, sysmis, next)
         with _ ->
             fs.Dispose()
             reraise ()

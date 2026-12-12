@@ -68,26 +68,26 @@ type Column
     let dataView = data |> Option.map snd
     let validView = valid |> Option.map snd
 
-    let scratch = Array.zeroCreate<byte> 8
-
     let readInt16 (i: int) =
         match dataView with
         | Some v ->
+            let raw = v.ReadInt16(int64 i * 2L)
+
             if BitConverter.IsLittleEndian then
-                v.ReadInt16(int64 i * 2L)
+                raw
             else
-                v.ReadArray(int64 i * 2L, scratch, 0, 2) |> ignore
-                BinaryPrimitives.ReadInt16LittleEndian(ReadOnlySpan(scratch, 0, 2))
+                BinaryPrimitives.ReverseEndianness raw
         | None -> 0s
 
     let readInt32 (i: int) =
         match dataView with
         | Some v ->
+            let raw = v.ReadInt32(int64 i * 4L)
+
             if BitConverter.IsLittleEndian then
-                v.ReadInt32(int64 i * 4L)
+                raw
             else
-                v.ReadArray(int64 i * 4L, scratch, 0, 4) |> ignore
-                BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan(scratch, 0, 4))
+                BinaryPrimitives.ReverseEndianness raw
         | None -> 0
 
     let readDouble (i: int) =
@@ -96,8 +96,7 @@ type Column
             if BitConverter.IsLittleEndian then
                 v.ReadDouble(int64 i * 8L)
             else
-                v.ReadArray(int64 i * 8L, scratch, 0, 8) |> ignore
-                BinaryPrimitives.ReadDoubleLittleEndian(ReadOnlySpan(scratch, 0, 8))
+                BitConverter.Int64BitsToDouble(BinaryPrimitives.ReverseEndianness(v.ReadInt64(int64 i * 8L)))
         | None -> 0.0
 
     member _.Info = info
@@ -145,7 +144,20 @@ type Column
     /// The string value of case `i`; None when invalid or not a string column.
     member this.String(i: int) : string option =
         if info.Storage = Utf8Dictionary && this.IsValid i then
-            Some dictionary[readInt32 i]
+            let idx = readInt32 i
+
+            if idx < 0 || idx >= dictionary.Length then
+                raise (
+                    InvalidDataException(
+                        sprintf
+                            "String dictionary index %d out of range [0, %d) in column %A."
+                            idx
+                            dictionary.Length
+                            info.Name
+                    )
+                )
+
+            Some dictionary[idx]
         else
             None
 
@@ -162,7 +174,8 @@ type ColumnStore internal (dir: string, manifest: Manifest, openColumn: ColumnIn
         let d = Dictionary<string, ColumnInfo>(StringComparer.OrdinalIgnoreCase)
 
         for c in manifest.Columns do
-            d[c.Name] <- c
+            if not (d.TryAdd(c.Name, c)) then
+                raise (InvalidDataException(sprintf "Duplicate column name %A in manifest at %s." c.Name dir))
 
         d
 
@@ -220,7 +233,7 @@ module Columnar =
         | "Int32" -> Int32
         | "Float64" -> Float64
         | "Utf8Dictionary" -> Utf8Dictionary
-        | s -> failwithf "Unknown column storage %A." s
+        | s -> raise (InvalidDataException(sprintf "Unknown column storage %A." s))
 
     let private kindName =
         function
@@ -237,7 +250,7 @@ module Columnar =
         | "Date" -> Kind.Date
         | "DateTime" -> Kind.DateTime
         | "Duration" -> Kind.Duration
-        | s -> failwithf "Unknown column kind %A." s
+        | s -> raise (InvalidDataException(sprintf "Unknown column kind %A." s))
 
     let private fileStem (position: int) = sprintf "col-%05d" position
 
@@ -361,17 +374,52 @@ module Columnar =
         let bytes = File.ReadAllBytes path
 
         if bytes.Length < 4 then
-            [||]
-        else
-            let count = BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan(bytes, 0, 4))
+            raise (InvalidDataException(sprintf "Truncated dictionary file %s (%d bytes)." path bytes.Length))
 
-            let offsets =
-                Array.init (count + 1) (fun k ->
-                    BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan(bytes, 4 + 4 * k, 4)))
+        let count = BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan(bytes, 0, 4))
 
-            let blob = 4 + 4 * (count + 1)
+        if count < 0 then
+            raise (InvalidDataException(sprintf "Negative dictionary count %d in %s." count path))
 
-            Array.init count (fun k -> Encoding.UTF8.GetString(bytes, blob + offsets[k], offsets[k + 1] - offsets[k]))
+        let blob64 = 4L + 4L * (int64 count + 1L)
+
+        if blob64 > int64 bytes.Length then
+            raise (
+                InvalidDataException(
+                    sprintf
+                        "Dictionary offset table for %d entries exceeds file length %d in %s."
+                        count
+                        bytes.Length
+                        path
+                )
+            )
+
+        let blob = int blob64
+        let payloadLen = bytes.Length - blob
+
+        let offsets =
+            Array.init (count + 1) (fun k -> BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan(bytes, 4 + 4 * k, 4)))
+
+        if offsets[0] < 0 || offsets[0] > payloadLen then
+            raise (InvalidDataException(sprintf "Invalid initial dictionary offset %d in %s." offsets[0] path))
+
+        for k in 0 .. count - 1 do
+            let lo = offsets[k]
+            let hi = offsets[k + 1]
+
+            if hi < lo || hi > payloadLen then
+                raise (
+                    InvalidDataException(
+                        sprintf
+                            "Invalid dictionary offset range [%d, %d] for payload length %d in %s."
+                            lo
+                            hi
+                            payloadLen
+                            path
+                    )
+                )
+
+        Array.init count (fun k -> Encoding.UTF8.GetString(bytes, blob + offsets[k], offsets[k + 1] - offsets[k]))
 
     /// Writes the file's cases as a columnar store under `dir` (created if absent). The file's
     /// cases are consumed by the typing pass; the writing passes reopen it by path.
@@ -456,71 +504,76 @@ module Columnar =
             let batch = [| batchStart .. min (vars.Length - 1) (batchStart + batchSize - 1) |]
             use reopened = SavFile.openFile file.Path file.EncodingOverride
 
-            let streams =
-                batch
-                |> Array.map (fun i ->
-                    new BufferedStream(
-                        new FileStream(
-                            Path.Combine(dir, infos[i].DataFile),
-                            FileMode.Create,
-                            FileAccess.Write,
-                            FileShare.None,
-                            1 <<< 12
-                        ),
-                        1 <<< 16
-                    ))
-
+            let streams = Array.zeroCreate<BufferedStream> batch.Length
             let validity = batch |> Array.map (fun _ -> Array.zeroCreate<byte> validityBytes)
-            let b = Array.zeroCreate<byte> 8
 
             let written, _ =
-                SavFile.scan reopened (fun row values ->
+                try
                     for k in 0 .. batch.Length - 1 do
                         let i = batch[k]
-                        let out = streams[k]
 
-                        let present =
-                            match values[i], storages[i] with
-                            | RNum None, _ -> false
-                            | RNum(Some x), Int8 ->
-                                out.WriteByte(byte (sbyte x))
-                                true
-                            | RNum(Some x), Int16 ->
-                                BinaryPrimitives.WriteInt16LittleEndian(Span b, int16 x)
-                                out.Write(b, 0, 2)
-                                true
-                            | RNum(Some x), Int32 ->
-                                BinaryPrimitives.WriteInt32LittleEndian(Span b, int x)
-                                out.Write(b, 0, 4)
-                                true
-                            | RNum(Some x), Float64 ->
-                                BinaryPrimitives.WriteDoubleLittleEndian(Span b, x)
-                                out.Write(b, 0, 8)
-                                true
-                            | RNum(Some _), Utf8Dictionary -> failwith "A numeric value met a string column."
-                            | RStr s, Utf8Dictionary ->
-                                BinaryPrimitives.WriteInt32LittleEndian(Span b, indexes[i][s])
-                                out.Write(b, 0, 4)
-                                true
-                            | RStr _, _ -> failwith "A string value met a numeric column."
+                        streams[k] <-
+                            new BufferedStream(
+                                new FileStream(
+                                    Path.Combine(dir, infos[i].DataFile),
+                                    FileMode.Create,
+                                    FileAccess.Write,
+                                    FileShare.None,
+                                    1 <<< 12
+                                ),
+                                1 <<< 16
+                            )
 
-                        if present then
-                            validity[k][row >>> 3] <- validity[k][row >>> 3] ||| (1uy <<< (row &&& 7))
-                        else
-                            // Keep the column rectangular: a zero of the storage width.
-                            let width =
-                                match storages[i] with
-                                | Int8 -> 1
-                                | Int16 -> 2
-                                | Int32
-                                | Utf8Dictionary -> 4
-                                | Float64 -> 8
+                    let b = Array.zeroCreate<byte> 8
 
-                            Array.Clear(b, 0, width)
-                            out.Write(b, 0, width))
+                    SavFile.scan reopened (fun row values ->
+                        for k in 0 .. batch.Length - 1 do
+                            let i = batch[k]
+                            let out = streams[k]
 
-            for s in streams do
-                s.Dispose()
+                            let present =
+                                match values[i], storages[i] with
+                                | RNum None, _ -> false
+                                | RNum(Some x), Int8 ->
+                                    out.WriteByte(byte (sbyte x))
+                                    true
+                                | RNum(Some x), Int16 ->
+                                    BinaryPrimitives.WriteInt16LittleEndian(Span b, int16 x)
+                                    out.Write(b, 0, 2)
+                                    true
+                                | RNum(Some x), Int32 ->
+                                    BinaryPrimitives.WriteInt32LittleEndian(Span b, int x)
+                                    out.Write(b, 0, 4)
+                                    true
+                                | RNum(Some x), Float64 ->
+                                    BinaryPrimitives.WriteDoubleLittleEndian(Span b, x)
+                                    out.Write(b, 0, 8)
+                                    true
+                                | RNum(Some _), Utf8Dictionary -> failwith "A numeric value met a string column."
+                                | RStr s, Utf8Dictionary ->
+                                    BinaryPrimitives.WriteInt32LittleEndian(Span b, indexes[i][s])
+                                    out.Write(b, 0, 4)
+                                    true
+                                | RStr _, _ -> failwith "A string value met a numeric column."
+
+                            if present then
+                                validity[k][row >>> 3] <- validity[k][row >>> 3] ||| (1uy <<< (row &&& 7))
+                            else
+                                // Keep the column rectangular: a zero of the storage width.
+                                let width =
+                                    match storages[i] with
+                                    | Int8 -> 1
+                                    | Int16 -> 2
+                                    | Int32
+                                    | Utf8Dictionary -> 4
+                                    | Float64 -> 8
+
+                                Array.Clear(b, 0, width)
+                                out.Write(b, 0, width))
+                finally
+                    for s in streams do
+                        if not (isNull s) then
+                            s.Dispose()
 
             if written <> cases then
                 failwithf "%s: the file changed between passes (%d cases, then %d)." file.Path cases written
@@ -547,6 +600,13 @@ module Columnar =
     //  Reading
     // ------------------------------------------------------------------------
 
+    let private disposeMap (m: (MemoryMappedFile * MemoryMappedViewAccessor) option) =
+        match m with
+        | Some(f, v) ->
+            v.Dispose()
+            f.Dispose()
+        | None -> ()
+
     let private mapFile (path: string) =
         if FileInfo(path).Length = 0L then
             None
@@ -554,25 +614,87 @@ module Columnar =
             let f =
                 MemoryMappedFile.CreateFromFile(path, FileMode.Open, null, 0L, MemoryMappedFileAccess.Read)
 
-            let v = f.CreateViewAccessor(0L, 0L, MemoryMappedFileAccess.Read)
-            Some(f, v)
+            try
+                let v = f.CreateViewAccessor(0L, 0L, MemoryMappedFileAccess.Read)
+                Some(f, v)
+            with _ ->
+                f.Dispose()
+                reraise ()
+
+    let private resolveContainedPath (rootWithSep: string) (relativePath: string) (fieldName: string) =
+        if String.IsNullOrWhiteSpace relativePath then
+            raise (InvalidDataException(sprintf "Manifest %s path must not be empty." fieldName))
+
+        if Path.IsPathRooted relativePath then
+            raise (InvalidDataException(sprintf "Manifest %s path %A must be relative." fieldName relativePath))
+
+        let full = Path.GetFullPath(Path.Combine(rootWithSep, relativePath))
+
+        let cmp =
+            if OperatingSystem.IsWindows() then
+                StringComparison.OrdinalIgnoreCase
+            else
+                StringComparison.Ordinal
+
+        if not (full.StartsWith(rootWithSep, cmp)) then
+            raise (InvalidDataException(sprintf "Manifest %s path %A escapes store directory." fieldName relativePath))
+
+        full
 
     /// Opens a store written by `write`. Columns are memory-mapped on first access.
     let openStore (dir: string) : ColumnStore =
-        let manifest = readManifest (Path.Combine(dir, "manifest.json"))
+        let rootWithSep =
+            Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + string Path.DirectorySeparatorChar
+
+        let manifest = readManifest (Path.Combine(rootWithSep, "manifest.json"))
 
         if manifest.Format <> FormatName then
-            failwithf "%s is not a %s store (format %A)." dir FormatName manifest.Format
+            raise (InvalidDataException(sprintf "%s is not a %s store (format %A)." dir FormatName manifest.Format))
+
+        if manifest.Version <> FormatVersion then
+            raise (
+                InvalidDataException(
+                    sprintf "Unsupported columnar store version %d (expected %d)." manifest.Version FormatVersion
+                )
+            )
+
+        if manifest.Cases < 0 then
+            raise (InvalidDataException(sprintf "Invalid negative case count %d in manifest." manifest.Cases))
+
+        for info in manifest.Columns do
+            resolveContainedPath rootWithSep info.DataFile "data" |> ignore
+            resolveContainedPath rootWithSep info.ValidityFile "validity" |> ignore
+
+            match info.DictionaryFile with
+            | Some f -> resolveContainedPath rootWithSep f "dictionary" |> ignore
+            | None -> ()
 
         let openColumn (info: ColumnInfo) =
-            let data = mapFile (Path.Combine(dir, info.DataFile))
-            let valid = mapFile (Path.Combine(dir, info.ValidityFile))
+            let dataPath = resolveContainedPath rootWithSep info.DataFile "data"
+            let validPath = resolveContainedPath rootWithSep info.ValidityFile "validity"
 
-            let dictionary =
-                match info.DictionaryFile with
-                | Some f -> readDictionary (Path.Combine(dir, f))
-                | None -> [||]
+            let dictPath =
+                info.DictionaryFile
+                |> Option.map (fun f -> resolveContainedPath rootWithSep f "dictionary")
 
-            new Column(info, manifest.Cases, data, valid, dictionary)
+            let data = mapFile dataPath
+
+            try
+                let valid = mapFile validPath
+
+                try
+                    let dictionary =
+                        match dictPath with
+                        | Some p -> readDictionary p
+                        | None -> [||]
+
+                    new Column(info, manifest.Cases, data, valid, dictionary)
+                with _ ->
+                    disposeMap valid
+                    reraise ()
+            with _ ->
+                disposeMap data
+                reraise ()
 
         new ColumnStore(dir, manifest, openColumn)

@@ -12,12 +12,42 @@ open System.IO.Compression
 //  as a stream of 8-byte units under each of the three compression modes.
 // ============================================================================
 
+module internal BinaryLimits =
+    /// Maximum byte size for a single dictionary record, string field, or .zsav block (64 MiB).
+    [<Literal>]
+    let maxBlockBytes = 67_108_864
+
+    /// Maximum consecutive 0uy padding bytes allowed in a bytecode stream before failing closed.
+    [<Literal>]
+    let maxPaddingRun = 1_048_576
+
 /// Fixed-size reads in the file's byte order (`swap` = the file's order differs from the host's).
 type Src(s: Stream, swap: bool) =
     member _.Stream = s
     member _.Swap = swap
 
-    member _.Bytes(n: int) =
+    member internal _.Remaining =
+        if s.CanSeek then
+            max 0L (s.Length - s.Position)
+        else
+            Int64.MaxValue
+
+    member this.Bytes(n: int) =
+        if n < 0 then
+            raise (InvalidDataException(sprintf "Negative byte length %d." n))
+
+        if n > BinaryLimits.maxBlockBytes then
+            raise (
+                InvalidDataException(sprintf "Declared byte length %d exceeds limit %d." n BinaryLimits.maxBlockBytes)
+            )
+
+        if s.CanSeek && int64 n > this.Remaining then
+            raise (
+                InvalidDataException(
+                    sprintf "Declared byte length %d exceeds remaining stream bytes %d." n this.Remaining
+                )
+            )
+
         let b = Array.zeroCreate<byte> n
         s.ReadExactly(b, 0, n)
         b
@@ -44,6 +74,7 @@ type ConcatStream(parts: seq<unit -> Stream>) =
     inherit Stream()
     let e = parts.GetEnumerator()
     let mutable cur: Stream = null
+    let mutable disposed = false
     override _.CanRead = true
     override _.CanSeek = false
     override _.CanWrite = false
@@ -58,27 +89,80 @@ type ConcatStream(parts: seq<unit -> Stream>) =
     override _.SetLength _ = raise (NotSupportedException())
     override _.Write(_, _, _) = raise (NotSupportedException())
 
-    override this.Read(buffer: byte[], offset: int, count: int) =
-        if isNull cur then
-            if e.MoveNext() then
-                cur <- e.Current()
-                this.Read(buffer, offset, count)
-            else
-                0
-        else
-            let n = cur.Read(buffer, offset, count)
+    override _.Read(buffer: byte[], offset: int, count: int) =
+        let mutable result = 0
+        let mutable done' = count = 0
 
-            if n > 0 then
-                n
+        while not done' do
+            if isNull cur then
+                if e.MoveNext() then cur <- e.Current() else done' <- true
             else
-                cur.Dispose()
-                cur <- null
-                this.Read(buffer, offset, count)
+                let n = cur.Read(buffer, offset, count)
+
+                if n > 0 then
+                    result <- n
+                    done' <- true
+                else
+                    cur.Dispose()
+                    cur <- null
+
+        result
 
     override _.Dispose(disposing: bool) =
-        if disposing && not (isNull cur) then
-            cur.Dispose()
-            cur <- null
+        if disposing && not disposed then
+            disposed <- true
+
+            if not (isNull cur) then
+                cur.Dispose()
+                cur <- null
+
+            e.Dispose()
+
+        base.Dispose disposing
+
+/// A read-only wrapper that enforces a hard uncompressed byte cap on a decompressed block.
+type private BoundedDecompressStream(inner: Stream, maxBytes: int64) =
+    inherit Stream()
+    let mutable totalRead = 0L
+    let probe = Array.zeroCreate<byte> 1
+    override _.CanRead = true
+    override _.CanSeek = false
+    override _.CanWrite = false
+    override _.Length = raise (NotSupportedException())
+
+    override _.Position
+        with get () = raise (NotSupportedException())
+        and set _ = raise (NotSupportedException())
+
+    override _.Flush() = ()
+    override _.Seek(_, _) = raise (NotSupportedException())
+    override _.SetLength _ = raise (NotSupportedException())
+    override _.Write(_, _, _) = raise (NotSupportedException())
+
+    override _.Read(buffer: byte[], offset: int, count: int) =
+        if count = 0 then
+            0
+        else
+            let rem = maxBytes - totalRead
+
+            if rem <= 0L then
+                if inner.Read(probe, 0, 1) > 0 then
+                    raise (
+                        InvalidDataException(
+                            sprintf "Decompressed block exceeds declared uncompressed size %d." maxBytes
+                        )
+                    )
+
+                0
+            else
+                let toRead = int (min (int64 count) rem)
+                let n = inner.Read(buffer, offset, toRead)
+                totalRead <- totalRead + int64 n
+                n
+
+    override _.Dispose(disposing: bool) =
+        if disposing then
+            inner.Dispose()
 
         base.Dispose disposing
 
@@ -126,36 +210,63 @@ module Binary =
         let mutable pos = 8
         let mutable finished = false
 
-        let rec next () =
-            if finished then
-                UEnd
-            elif pos >= 8 then
-                if readUpTo s cmd = 8 then
-                    pos <- 0
-                    next ()
-                else
-                    finished <- true
-                    UEnd
-            else
-                let code = cmd[pos]
-                pos <- pos + 1
+        let next () =
+            let mutable paddingRun = 0
+            let mutable result = UEnd
+            let mutable produced = false
 
-                match code with
-                | 0uy -> next () // padding
-                | 252uy ->
-                    finished <- true
-                    UEnd
-                | 253uy ->
-                    let b = Array.zeroCreate<byte> 8
-
-                    if readUpTo s b = 8 then
-                        UBytes b
+            while not produced do
+                if finished then
+                    result <- UEnd
+                    produced <- true
+                elif pos >= 8 then
+                    if readUpTo s cmd = 8 then
+                        pos <- 0
                     else
                         finished <- true
-                        UEnd
-                | 254uy -> USpaces
-                | 255uy -> USysMis
-                | c -> UNum(float c - bias)
+                        result <- UEnd
+                        produced <- true
+                else
+                    let code = cmd[pos]
+                    pos <- pos + 1
+
+                    match code with
+                    | 0uy ->
+                        paddingRun <- paddingRun + 1
+
+                        if paddingRun > BinaryLimits.maxPaddingRun then
+                            raise (
+                                InvalidDataException(
+                                    sprintf
+                                        "Bytecode stream exceeded %d consecutive padding bytes."
+                                        BinaryLimits.maxPaddingRun
+                                )
+                            )
+                    | 252uy ->
+                        finished <- true
+                        result <- UEnd
+                        produced <- true
+                    | 253uy ->
+                        let b = Array.zeroCreate<byte> 8
+
+                        if readUpTo s b = 8 then
+                            result <- UBytes b
+                        else
+                            finished <- true
+                            result <- UEnd
+
+                        produced <- true
+                    | 254uy ->
+                        result <- USpaces
+                        produced <- true
+                    | 255uy ->
+                        result <- USysMis
+                        produced <- true
+                    | c ->
+                        result <- UNum(float c - bias)
+                        produced <- true
+
+            result
 
         next
 
@@ -166,24 +277,59 @@ module Binary =
         let _zheaderOfs = src.Int64()
         let ztrailerOfs = src.Int64()
         let _ztrailerLen = src.Int64()
+
+        if ztrailerOfs < 0L || (s.CanSeek && ztrailerOfs > s.Length - 24L) then
+            raise (InvalidDataException(sprintf "Invalid .zsav trailer offset %d." ztrailerOfs))
+
         s.Position <- ztrailerOfs
         let _bias = src.Int64()
         let _zero = src.Int64()
         let _blockSize = src.Int32()
         let nBlocks = src.Int32()
 
+        if nBlocks < 0 then
+            raise (InvalidDataException(sprintf "Negative .zsav block count %d." nBlocks))
+
+        if s.CanSeek && int64 nBlocks * 24L > src.Remaining then
+            raise (InvalidDataException(sprintf ".zsav block count %d exceeds remaining stream bytes." nBlocks))
+
         let blocks =
             [ for _ in 1..nBlocks do
                   let _uncompressedOfs = src.Int64()
                   let compressedOfs = src.Int64()
-                  let _uncompressedSize = src.Int32()
+                  let uncompressedSize = src.Int32()
                   let compressedSize = src.Int32()
-                  compressedOfs, compressedSize ]
 
-        let openBlock (ofs: int64, len: int) () =
-            s.Position <- ofs
-            let buf = Array.zeroCreate<byte> len
-            s.ReadExactly(buf, 0, len)
-            new ZLibStream(new MemoryStream(buf), CompressionMode.Decompress) :> Stream
+                  if compressedSize < 0 || compressedSize > BinaryLimits.maxBlockBytes then
+                      raise (InvalidDataException(sprintf "Invalid .zsav compressed block size %d." compressedSize))
+
+                  if uncompressedSize < 0 || uncompressedSize > BinaryLimits.maxBlockBytes then
+                      raise (InvalidDataException(sprintf "Invalid .zsav uncompressed block size %d." uncompressedSize))
+
+                  if
+                      compressedOfs < 0L
+                      || (s.CanSeek
+                          && (compressedOfs > s.Length || int64 compressedSize > s.Length - compressedOfs))
+                  then
+                      raise (
+                          InvalidDataException(
+                              sprintf "Invalid .zsav compressed block range [%d, +%d)." compressedOfs compressedSize
+                          )
+                      )
+
+                  compressedOfs, compressedSize, uncompressedSize ]
+
+        let openBlock (ofs: int64, compLen: int, uncompLen: int) () =
+            if compLen = 0 then
+                if uncompLen > 0 then
+                    raise (InvalidDataException("Empty .zsav compressed block declares non-zero uncompressed size."))
+
+                new MemoryStream(Array.empty<byte>, false) :> Stream
+            else
+                s.Position <- ofs
+                let buf = Array.zeroCreate<byte> compLen
+                s.ReadExactly(buf, 0, compLen)
+                let z = new ZLibStream(new MemoryStream(buf), CompressionMode.Decompress)
+                new BoundedDecompressStream(z, int64 uncompLen) :> Stream
 
         new ConcatStream(blocks |> Seq.map openBlock) :> Stream

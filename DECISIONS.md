@@ -1,5 +1,31 @@
 # Decisions
 
+## 2026-12-12 — D9: untrusted-input bounds and fail-closed validation
+
+The binary `.sav`/`.zsav` parser and columnar store reader treat all input files as untrusted and fail
+closed with `InvalidDataException` rather than allocating unboundedly, overflowing 32-bit counters,
+recursing on empty blocks, or reading outside the store directory:
+
+- **Single-allocation and block cap (`64 MiB`):** `Src.Bytes` rejects negative lengths, lengths above
+  `64 MiB`, and lengths exceeding remaining stream bytes before allocating. `.zsav` compressed and
+  uncompressed block sizes are capped at `64 MiB`, and `ZLibStream` decompression is wrapped in a
+  bounded stream that probes past the block's declared `uncompressedSize` and refuses decompression
+  bombs.
+- **64-bit arithmetic and SPSS field bounds:** Type-7 extension lengths (`size * count`), display
+  parameter counts, very-long-string segment counts (`(w + 251) / 252`, max width `32767`), and
+  dictionary record counts are checked in `int64` against remaining stream bytes. Type-2 variable
+  records reject `typ < -1`, `typ > 32767`, and `nMissing` outside `{ -3, -2, 0, 1, 2, 3 }`.
+- **Iterative streaming and padding cap:** `ConcatStream.Read` and `Binary.bytecodeUnits` run
+  iteratively; consecutive `0uy` bytecode padding bytes are capped at `1 MiB` (`1,048,576`).
+  `ConcatStream` disposes its enumerator and `SavFile` retains and disposes its `.zsav` case stream.
+  Dictionary SHA-256 fingerprinting streams in `64 KiB` chunks via `IncrementalHash`.
+- **Columnar store containment and validation:** `Columnar.openStore` rejects unsupported versions,
+  negative case counts, duplicate case-insensitive column names, rooted paths, and any `DataFile`,
+  `ValidityFile`, or `DictionaryFile` whose canonical path escapes `Path.GetFullPath(dir)`. String
+  `.dict` files validate count, header size, and monotonic in-bounds offsets before decoding. Column
+  readers avoid shared mutable scratch buffers and dispose streams and memory-mapped views on every
+  failure path.
+
 ## 2026-11-09 — D8: publication is a tag, under Trusted Publishing
 
 A `v*` tag push runs `.github/workflows/publish-packages.yml`: the gate, then `dotnet pack` of the one

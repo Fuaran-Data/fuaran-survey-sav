@@ -117,6 +117,24 @@ module Records =
           FileLabel = text h 109 64
           Raw = h }
 
+    let private checkCount (src: Src) (label: string) (count: int) (minBytesPerItem: int64) =
+        if count < 0 then
+            raise (InvalidDataException(sprintf "Negative %s count %d." label count))
+
+        let required = int64 count * minBytesPerItem
+
+        if src.Stream.CanSeek && required > src.Remaining then
+            raise (
+                InvalidDataException(
+                    sprintf
+                        "%s count %d requires at least %d bytes, only %d remaining."
+                        label
+                        count
+                        required
+                        src.Remaining
+                )
+            )
+
     /// Reads every dictionary record up to and including the type-999 terminator. The stream
     /// is left positioned at the first byte of case data.
     let readDictionary (src: Src) =
@@ -131,8 +149,16 @@ module Records =
             match src.Int32() with
             | 2 ->
                 let typ = src.Int32()
+
+                if typ < -1 || typ > 32767 then
+                    raise (InvalidDataException(sprintf "Invalid variable type %d." typ))
+
                 let hasLabel = src.Int32()
                 let nMissing = src.Int32()
+
+                if nMissing < -3 || nMissing = -1 || nMissing > 3 then
+                    raise (InvalidDataException(sprintf "Invalid missing value count %d." nMissing))
+
                 let print = src.Int32()
                 let write = src.Int32()
                 let name = src.Bytes 8
@@ -146,7 +172,8 @@ module Records =
                     else
                         None
 
-                let missing = [ for _ in 1 .. abs nMissing -> src.Bytes 8 ]
+                let missingCount = if nMissing < 0 then -nMissing else nMissing
+                let missing = [ for _ in 1..missingCount -> src.Bytes 8 ]
                 unitIndex <- unitIndex + 1
 
                 if typ <> -1 then
@@ -161,6 +188,7 @@ module Records =
                           Index = unitIndex }
             | 3 ->
                 let n = src.Int32()
+                checkCount src "value label" n 16L
 
                 let labels =
                     [| for _ in 1..n do
@@ -173,12 +201,18 @@ module Records =
                 let rt = src.Int32()
 
                 if rt <> 4 then
-                    failwithf "Value-label record not followed by its variable list (got record type %d)." rt
+                    raise (
+                        InvalidDataException(
+                            sprintf "Value-label record not followed by its variable list (got record type %d)." rt
+                        )
+                    )
 
                 let nv = src.Int32()
+                checkCount src "value-label variable index" nv 4L
                 labelSets.Add([| for _ in 1..nv -> src.Int32() |], labels)
             | 6 ->
                 let lines = src.Int32()
+                checkCount src "document line" lines 80L
 
                 for _ in 1..lines do
                     documents.Add(src.Bytes 80)
@@ -187,15 +221,49 @@ module Records =
                 let size = src.Int32()
                 let count = src.Int32()
 
+                if size < 0 || count < 0 then
+                    raise (
+                        InvalidDataException(sprintf "Negative extension record size (%d) or count (%d)." size count)
+                    )
+
+                let totalBytes = int64 size * int64 count
+
+                if totalBytes > int64 BinaryLimits.maxBlockBytes then
+                    raise (
+                        InvalidDataException(
+                            sprintf
+                                "Extension record subtype %d byte length %d exceeds limit %d."
+                                subtype
+                                totalBytes
+                                BinaryLimits.maxBlockBytes
+                        )
+                    )
+
+                if src.Stream.CanSeek && totalBytes > src.Remaining then
+                    raise (
+                        InvalidDataException(
+                            sprintf
+                                "Extension record subtype %d byte length %d exceeds remaining stream bytes %d."
+                                subtype
+                                totalBytes
+                                src.Remaining
+                        )
+                    )
+
                 extensions.Add
                     { Subtype = subtype
                       Size = size
                       Count = count
-                      Data = src.Bytes(size * count) }
+                      Data = src.Bytes(int totalBytes) }
             | 999 ->
                 src.Int32() |> ignore
                 fin <- true
-            | t -> failwithf "Unexpected dictionary record type %d at byte %d." t (src.Stream.Position - 4L)
+            | t ->
+                raise (
+                    InvalidDataException(
+                        sprintf "Unexpected dictionary record type %d at byte %d." t (src.Stream.Position - 4L)
+                    )
+                )
 
         { Variables = List.ofSeq vars
           LabelSets = List.ofSeq labelSets
