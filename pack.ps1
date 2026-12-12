@@ -1,5 +1,5 @@
-# Pack Fuaran.Survey.Sav into a local folder feed — by default the shared feed three directories up from
-# this repository, the layout it is developed in. Publication to nuget.org is NOT this script: it is a `v*`
+﻿# Pack Fuaran.Survey.Sav into a local folder feed — by default `./artifacts` inside this repository
+# (or the directory passed via `-Feed`). Publication to nuget.org is NOT this script: it is a `v*`
 # tag (DECISIONS.md D8).
 #
 #   pwsh ./pack.ps1                      pack at the version in Directory.Build.props
@@ -24,7 +24,7 @@ $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $global:LASTEXITCODE = 0
 
-$feed = if ($Feed) { $Feed } else { Join-Path $PSScriptRoot '..\..\..\local-nuget-feed' }
+$feed = if ($Feed) { $Feed } else { Join-Path $PSScriptRoot 'artifacts' }
 if (-not (Test-Path $feed)) { New-Item -ItemType Directory -Force $feed | Out-Null }
 $feed = (Resolve-Path $feed).Path
 

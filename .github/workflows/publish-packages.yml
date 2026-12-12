@@ -23,15 +23,40 @@ permissions:
 
 jobs:
   publish:
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           global-json-file: global.json
+
+      - name: The tag names the version being packed
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if ($env:REF_TYPE -ne 'tag') {
+            Write-Error "ref_type '$($env:REF_TYPE)' is not 'tag'; refusing to publish"
+            exit 1
+          }
+          $version = ([xml](Get-Content Directory.Build.props)).Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1
+          $tag = $env:TAG_NAME
+          if ($tag -ne "v$version") {
+            Write-Error "tag '$tag' does not name the version in Directory.Build.props ('v$version'); refusing to publish"
+            exit 1
+          }
+          Write-Host "publishing $version"
+
+      - name: Publication boundary
+        shell: pwsh
+        run: ./gates/check-publication-boundary.ps1
 
       # The gate first: a tag that does not pass format, build and the suite publishes nothing.
       - name: Gate (format, build, tests)
@@ -43,19 +68,21 @@ jobs:
       - name: Pack
         run: >
           dotnet pack src/Fuaran.Survey.Sav/Fuaran.Survey.Sav.fsproj
-          -c Release -o "${{ github.workspace }}/artifacts" --nologo
+          -c Release -o "$GITHUB_WORKSPACE/artifacts" --nologo
 
       # Auth is Trusted Publishing (OIDC): a policy on nuget.org (repository owner / repository /
       # this workflow's file name) exchanges the job's OIDC token for a 1-hour API key — no
       # long-lived secret to rotate. `user` is the nuget.org profile the policy belongs to. The
       # login step sits immediately before the push so the temporary key cannot expire mid-run.
       - name: NuGet login (OIDC → temporary API key)
-        uses: NuGet/login@v1
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1
         id: nuget-login
         with:
           user: ajwillshire # the policy owner (a nuget.org profile name is public, not a secret)
 
       - name: Push to nuget.org
+        env:
+          NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
         run: |
           # nullglob so an empty directory yields an empty list rather than the literal pattern,
           # and each package is pushed individually — `dotnet nuget push` takes a single path.
@@ -82,6 +109,6 @@ jobs:
           for pkg in "${pkgs[@]}"; do
             dotnet nuget push "$pkg" \
               --source https://api.nuget.org/v3/index.json \
-              --api-key ${{ steps.nuget-login.outputs.NUGET_API_KEY }} \
+              --api-key "$NUGET_API_KEY" \
               --skip-duplicate
           done
