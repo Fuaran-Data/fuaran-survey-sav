@@ -367,12 +367,16 @@ module Dictionary =
     /// Subtype 11, as (measure, width option, alignment) per non-continuation variable record.
     /// `count` is 2 or 3 per record; anything else is not interpreted.
     let parseDisplayParameters (swap: bool) (recordCount: int) (e: Extension) =
+        let count64 = int64 e.Count
+        let rec64 = int64 recordCount
+
         let perVar =
-            if e.Count = 3 * recordCount then 3
-            elif e.Count = 2 * recordCount then 2
+            if rec64 <= 0L || count64 <= 0L then 0
+            elif count64 = 3L * rec64 then 3
+            elif count64 = 2L * rec64 then 2
             else 0
 
-        if perVar = 0 || recordCount = 0 then
+        if perVar = 0 || int64 e.Data.Length < rec64 * int64 perVar * 4L then
             None
         else
             let s = Src(new MemoryStream(e.Data), swap)
@@ -407,6 +411,9 @@ module Dictionary =
               let _width = s.Int32()
               let n = s.Int32()
 
+              if n < 0 || int64 n * 8L > s.Remaining then
+                  raise (InvalidDataException(sprintf "Invalid long-string value-label count %d." n))
+
               let labels =
                   [ for _ in 1..n do
                         let value = decode (s.Bytes(s.Int32()))
@@ -424,6 +431,12 @@ module Dictionary =
               let name = decode (s.Bytes(s.Int32()))
               let n = int ((s.Bytes 1)[0])
               let valueLen = s.Int32()
+
+              if valueLen < 0 || int64 n * int64 valueLen > s.Remaining then
+                  raise (
+                      InvalidDataException(sprintf "Invalid long-string missing-value length %d (count %d)." valueLen n)
+                  )
+
               name, [ for _ in 1..n -> decode (s.Bytes valueLen) ] ]
 
     /// Subtype 16: the 64-bit case count, after an int64 that is always 1.
@@ -488,7 +501,20 @@ module Dictionary =
 
             match w with
             | Some w when w > 255 ->
-                let count = min ((w + 251) / 252) (rawVars.Length - k)
+                let segmentsNeeded = (int64 w + 251L) / 252L
+
+                if w > 32767 || segmentsNeeded > int64 (rawVars.Length - k) then
+                    raise (
+                        InvalidDataException(
+                            sprintf
+                                "Very long string %A declares width %d (%d segments), exceeding valid bounds."
+                                short
+                                w
+                                segmentsNeeded
+                        )
+                    )
+
+                let count = int segmentsNeeded
                 folded.Add((r, w, List.ofArray rawVars[k .. k + count - 1], k))
                 k <- k + count
             | _ ->
